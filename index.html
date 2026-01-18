@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Mediabunny simple compressor</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 720px; margin: 32px auto; padding: 0 16px; }
+      #drop { border: 2px dashed #aaa; border-radius: 12px; padding: 24px; text-align: center; }
+      #drop.drag { border-color: #0a7; background: #f3fffb; }
+      button { padding: 10px 14px; border-radius: 10px; border: 1px solid #ccc; background: #fff; cursor: pointer; }
+      progress { width: 100%; height: 14px; }
+      .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+      .muted { opacity: 0.7; font-size: 13px; }
+      .err { color: #b00020; white-space: pre-wrap; }
+      video { width: 100%; margin-top: 12px; border-radius: 12px; }
+    </style>
+  </head>
+  <body>
+    <h1>Simple Media Compression (Mediabunny)</h1>
+    <p class="muted">
+      Defaults: video 620 kbps → MP4, audio AAC mono 96 kbps @ 48kHz.
+      (Decode support depends on your browser/device.)
+    </p>
+
+    <div class="row">
+      <button id="pick">Select file</button>
+      <span id="name" class="muted"></span>
+    </div>
+
+    <div id="drop" class="muted" style="margin-top:16px;">
+      Drop a file here
+    </div>
+
+    <div style="margin-top:16px; display:none;" id="status">
+      <progress id="prog" value="0" max="1"></progress>
+      <div class="row" style="margin-top:8px;">
+        <span id="speed" class="muted"></span>
+        <a id="download" style="display:none;" download="compressed.mp4">Download output</a>
+      </div>
+    </div>
+
+    <div id="error" class="err" style="margin-top:12px;"></div>
+    <video id="preview" controls style="display:none;"></video>
+
+    <script type="module">
+      // Use an ESM CDN so you can do a no-build import.
+      // (jsDelivr hosts npm packages, including mediabunny.)  :contentReference[oaicite:2]{index=2}
+      import {
+        Input,
+        Output,
+        Conversion,
+        ALL_FORMATS,
+        BlobSource,
+        BufferTarget,
+        Mp4OutputFormat,
+      } from "https://cdn.jsdelivr.net/npm/mediabunny@1.27.0/+esm";
+
+      const VIDEO_BITRATE = 620_000; // 620 kbps
+      const AUDIO_BITRATE = 96_000;  // "normal" mono bitrate
+      const AUDIO_CHANNELS = 1;
+      const AUDIO_SAMPLE_RATE = 48_000;
+
+      const pickBtn = document.getElementById("pick");
+      const nameEl = document.getElementById("name");
+      const dropEl = document.getElementById("drop");
+      const statusEl = document.getElementById("status");
+      const progEl = document.getElementById("prog");
+      const speedEl = document.getElementById("speed");
+      const dlEl = document.getElementById("download");
+      const errEl = document.getElementById("error");
+      const videoEl = document.getElementById("preview");
+
+      let currentConversion = null;
+      let tick = null;
+
+      function resetUI() {
+        errEl.textContent = "";
+        dlEl.style.display = "none";
+        dlEl.href = "";
+        progEl.value = 0;
+        speedEl.textContent = "";
+        statusEl.style.display = "none";
+        videoEl.style.display = "none";
+        videoEl.src = "";
+      }
+
+      async function compress(file) {
+        resetUI();
+        nameEl.textContent = file.name;
+        statusEl.style.display = "";
+
+        // cancel any prior conversion
+        if (tick) clearInterval(tick);
+        if (currentConversion) {
+          try { await currentConversion.cancel(); } catch {}
+          currentConversion = null;
+        }
+
+        try {
+          const source = new BlobSource(file);
+          const input = new Input({ source, formats: ALL_FORMATS });
+
+          const output = new Output({
+            target: new BufferTarget(),
+            format: new Mp4OutputFormat(),
+          });
+
+          currentConversion = await Conversion.init({
+            input,
+            output,
+            video: {
+              codec: "avc",       // H.264 output for broad compatibility
+              bitrate: VIDEO_BITRATE,
+            },
+            audio: {
+              codec: "aac",
+              bitrate: AUDIO_BITRATE,
+              numberOfChannels: AUDIO_CHANNELS,
+              sampleRate: AUDIO_SAMPLE_RATE,
+            },
+            tags: {}, // strip metadata tags
+          });
+
+          if (!currentConversion.isValid) {
+            throw new Error(
+              "Conversion is not valid. Discarded tracks:\n" +
+              JSON.stringify(currentConversion.discardedTracks, null, 2)
+            );
+          }
+
+          let progress = 0;
+          currentConversion.onProgress = p => (progress = p);
+
+          const duration = await input.computeDuration();
+          const t0 = performance.now();
+
+          tick = setInterval(() => {
+            progEl.value = progress || 0;
+            if (progress > 0) {
+              const elapsed = (performance.now() - t0) / 1000;
+              const speed = duration / (elapsed / progress);
+              speedEl.textContent = `Speed: ~${speed.toPrecision(3)}x realtime`;
+            }
+          }, 1000 / 30);
+
+          await currentConversion.execute();
+          clearInterval(tick);
+          progEl.value = 1;
+
+          const buf = output.target.buffer;
+          const blob = new Blob([buf], { type: output.format.mimeType });
+
+          // show preview + download
+          const url = URL.createObjectURL(blob);
+          videoEl.src = url;
+          videoEl.style.display = "";
+          try { await videoEl.play(); } catch {}
+
+          dlEl.href = url;
+          dlEl.download = file.name.replace(/\.[^/.]+$/, "") + ".compressed.mp4";
+          dlEl.style.display = "";
+        } catch (e) {
+          console.error(e);
+          errEl.textContent = String(e?.stack || e);
+          if (tick) clearInterval(tick);
+          statusEl.style.display = "none";
+        }
+      }
+
+      // file picker
+      pickBtn.addEventListener("click", () => {
+        const inp = document.createElement("input");
+        inp.type = "file";
+        inp.accept = "video/*,audio/*";
+        inp.onchange = () => {
+          const f = inp.files && inp.files[0];
+          if (f) compress(f);
+        };
+        inp.click();
+      });
+
+      // drag & drop
+      ["dragenter", "dragover"].forEach(evt =>
+        dropEl.addEventListener(evt, e => {
+          e.preventDefault();
+          dropEl.classList.add("drag");
+        })
+      );
+      ["dragleave", "drop"].forEach(evt =>
+        dropEl.addEventListener(evt, e => {
+          e.preventDefault();
+          dropEl.classList.remove("drag");
+        })
+      );
+      dropEl.addEventListener("drop", e => {
+        const f = e.dataTransfer?.files?.[0];
+        if (f) compress(f);
+      });
+    </script>
+  </body>
+</html>
+
+
